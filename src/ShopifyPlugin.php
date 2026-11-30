@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace Inventoros\Plugins\Shopify;
 
+use App\Models\Inventory\ProductComponent;
 use Illuminate\Console\Application as Artisan;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Contracts\Debug\ExceptionHandler;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Route;
 use Inventoros\Plugins\Shopify\Console\PruneCommand;
 use Inventoros\Plugins\Shopify\Console\SyncCommand;
@@ -181,6 +183,9 @@ final class ShopifyPlugin
         add_filter('shipment_should_notify_customer', [Listeners::class, 'shouldNotifyShipment']);
         add_action('product_updated', [Listeners::class, 'catalogChanged']);
         add_action('variant_updated', [Listeners::class, 'catalogChanged']);
+
+        // Core fires no hook when a kit's component list changes.
+        Event::listen(['eloquent.saved: '.ProductComponent::class, 'eloquent.deleted: '.ProductComponent::class], [Listeners::class, 'componentChanged']);
 
         add_action(Kit::HOOK_PREFIX.'connection_verified', static function (Connection $connection, ?int $userId = null): void {
             RegisterWebhooks::dispatch($connection->id);

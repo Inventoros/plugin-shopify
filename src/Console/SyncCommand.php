@@ -23,9 +23,9 @@ use Inventoros\Plugins\Shopify\Sync\ProductPush;
  * shopify:sync, every 15 minutes: for each connection that can sync,
  * queue an incremental sync (products and orders changed since the
  * cursor), re-queue inbox entries left unprocessed (a worker died, the
- * connection was paused), re-push mapped kits when Inventoros owns stock
- * (a kit's component list can change without any stock moving; see
- * KitStock) and drain due outbox rows. Only queues work.
+ * connection was paused), queue mapped kits whose count changed without a
+ * hook when Inventoros owns stock (KitStock) and drain due outbox rows.
+ * Only queues work.
  */
 final class SyncCommand extends Command
 {
@@ -62,7 +62,7 @@ final class SyncCommand extends Command
             }
 
             if (SyncPolicy::for($connection)->pushesStock()) {
-                KitStock::queueMapped($connection);
+                KitStock::queueChanged($connection);
             }
 
             if ($outbox->hasDue($connection, InventoryPush::KIND)) {

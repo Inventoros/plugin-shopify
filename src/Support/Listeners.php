@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace Inventoros\Plugins\Shopify\Support;
 
 use App\Models\Inventory\Product;
+use App\Models\Inventory\ProductComponent;
 use App\Models\Inventory\ProductVariant;
 use App\Models\Shipping\Shipment;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Inventoros\Plugins\Shopify\Jobs\PushFulfilments;
 use Inventoros\Plugins\Shopify\Jobs\PushInventory;
@@ -62,26 +64,29 @@ final class Listeners
                 }
             }
 
-            foreach ($connections as $connection) {
-                $policy = SyncPolicy::for($connection);
+            self::queue($connections, $subjects);
+        });
+    }
 
-                if (! $policy->pushesStock()) {
-                    continue;
-                }
+    /**
+     * eloquent.saved / eloquent.deleted on a core ProductComponent: queue
+     * the kit whose component list changed, after the surrounding
+     * transaction commits (core fires no hook for it).
+     */
+    public static function componentChanged(mixed $component): void
+    {
+        if (! $component instanceof ProductComponent || ! KitStock::supported()) {
+            return;
+        }
 
-                $queued = false;
-                foreach ($subjects as [$type, $id]) {
-                    if (! self::isMapped($connection, $type, $id)) {
-                        continue;
-                    }
-                    app(Outbox::class)->put($connection, InventoryPush::KIND, InventoryPush::subject($type, $id), [], $policy->pushDelay());
-                    $queued = true;
-                }
+        DB::afterCommit(static function () use ($component): void {
+            self::guard(function () use ($component) {
+                $kit = Product::withoutGlobalScopes()->find($component->parent_product_id);
 
-                if ($queued) {
-                    PushInventory::dispatch($connection->id)->delay(now()->addSeconds($policy->pushDelay()));
+                if (KitStock::isKit($kit)) {
+                    self::queue(self::connected((int) $kit->organization_id), [['product', (int) $kit->id]]);
                 }
-            }
+            });
         });
     }
 
@@ -169,6 +174,36 @@ final class Listeners
         }
 
         return self::$connections[$organizationId];
+    }
+
+    /**
+     * Queue a stock push of the items each connection maps.
+     *
+     * @param  Collection<int, Connection>  $connections
+     * @param  array<int, array{0: string, 1: int}>  $subjects  [internal type, internal id]
+     */
+    private static function queue(Collection $connections, array $subjects): void
+    {
+        foreach ($connections as $connection) {
+            $policy = SyncPolicy::for($connection);
+
+            if (! $policy->pushesStock()) {
+                continue;
+            }
+
+            $queued = false;
+            foreach ($subjects as [$type, $id]) {
+                if (! self::isMapped($connection, $type, $id)) {
+                    continue;
+                }
+                app(Outbox::class)->put($connection, InventoryPush::KIND, InventoryPush::subject($type, $id), [], $policy->pushDelay());
+                $queued = true;
+            }
+
+            if ($queued) {
+                PushInventory::dispatch($connection->id)->delay(now()->addSeconds($policy->pushDelay()));
+            }
+        }
     }
 
     private static function isMapped(Connection $connection, string $type, int $id): bool

@@ -80,6 +80,7 @@ final class InventoryPush
         $primary = $this->locations->primary($connection->id);
         $quantities = [];
         $lines = [];
+        $sent = [];
 
         foreach ($entries as $entry) {
             $rows = $this->quantitiesFor($connection, $entry->subject, $locations, $primary);
@@ -91,6 +92,8 @@ final class InventoryPush
 
             if ($rows === []) {
                 $this->recorder->count($run, 'skipped');
+            } elseif (str_starts_with($entry->subject, 'p')) {
+                $sent[$rows[0]['internal_id']] = array_sum(array_column($rows, 'quantity'));
             }
         }
 
@@ -100,6 +103,8 @@ final class InventoryPush
         foreach (array_chunk($quantities, self::BATCH) as $batch) {
             $client->setInventoryQuantities($batch, $this->idempotencyKey($connection, $batch, $signature));
         }
+
+        KitStock::rememberSent($connection, $sent);
 
         foreach ($lines as $line) {
             $this->recorder->count($run, 'processed');

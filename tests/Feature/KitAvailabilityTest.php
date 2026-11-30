@@ -116,27 +116,50 @@ final class KitAvailabilityTest extends TestCase
         Queue::assertNotPushed(PushInventory::class);
     }
 
-    public function test_the_scheduled_sync_repushes_mapped_kits_so_a_component_list_edit_reaches_shopify(): void
+    /** Run the scheduled sync, then whatever it queued. */
+    private function scheduledSync(): void
     {
         Queue::fake();
+        $this->shopify->pushes = [];
+        $this->artisan('shopify:sync')->assertSuccessful();
+        (new PushInventory($this->store->id))->handle();
+    }
+
+    public function test_the_scheduled_sync_pushes_a_kit_whose_count_changed_without_a_hook(): void
+    {
         ProductComponent::query()->where('parent_product_id', $this->kit->id)->where('component_product_id', $this->partA->id)->update(['quantity' => 1]);
 
-        $this->artisan('shopify:sync')->assertSuccessful();
-
-        $this->assertSame(['p'.$this->kit->id], OutboxEntry::query()->pluck('subject')->all());
-        Queue::assertPushed(PushInventory::class);
-
-        (new PushInventory($this->store->id))->handle();
+        $this->scheduledSync();
 
         $this->assertSame(['4001@1001' => 7], $this->pushed());
+    }
+
+    public function test_the_scheduled_sync_does_not_send_an_unchanged_kit_again(): void
+    {
+        $this->scheduledSync();
+        $this->assertSame(['4001@1001' => 3], $this->pushed());
+
+        // Shopify may have sold some of those 3 since, in orders Inventoros
+        // has not imported. Sending 3 again would put them back on sale.
+        $this->scheduledSync();
+
+        $this->assertSame([], $this->pushed());
+    }
+
+    public function test_editing_the_component_list_pushes_the_kit_at_once(): void
+    {
+        ProductComponent::query()->where('parent_product_id', $this->kit->id)->where('component_product_id', $this->partA->id)->sole()->update(['quantity' => 1]);
+        $this->assertSame(['4001@1001' => 7], $this->pushed());
+
+        ProductComponent::query()->where('parent_product_id', $this->kit->id)->where('component_product_id', $this->partA->id)->sole()->delete();
+        $this->assertSame(['4001@1001' => 20], $this->pushed());
     }
 
     public function test_a_kit_core_cannot_sell_is_pushed_as_zero(): void
     {
         ProductComponent::query()->where('parent_product_id', $this->kit->id)->where('component_product_id', $this->partA->id)->update(['quantity' => 1.5]);
 
-        KitStock::queueMapped($this->store);
-        (new PushInventory($this->store->id))->handle();
+        $this->scheduledSync();
 
         $this->assertSame(['4001@1001' => 0], $this->pushed());
     }
