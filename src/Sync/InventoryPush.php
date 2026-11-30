@@ -31,8 +31,9 @@ use Inventoros\Plugins\Shopify\Support\Core;
  *   variant                       its own bins per warehouse on capable cores;
  *                                 primary only on older releases
  *   kit (core 2.7+)               how many its components can make, at the
- *                                 primary or "all stock" location only (see
- *                                 KitStock)
+ *                                 primary or "all stock" location; 0 at
+ *                                 every other mapped location, and 0 for a
+ *                                 variant of a kit (see KitStock)
  * Reservations reduce availability. Negative stock is pushed as 0.
  */
 final class InventoryPush
@@ -85,15 +86,15 @@ final class InventoryPush
         foreach ($entries as $entry) {
             $rows = $this->quantitiesFor($connection, $entry->subject, $locations, $primary);
 
-            foreach ($rows as $row) {
+            foreach (KitStock::toSend($entry, $rows) as $row) {
                 $quantities[] = ['inventory_item_id' => $row['inventory_item_id'], 'location_id' => $row['location_id'], 'quantity' => $row['quantity']];
                 $lines[] = $row;
             }
 
             if ($rows === []) {
                 $this->recorder->count($run, 'skipped');
-            } elseif (str_starts_with($entry->subject, 'p')) {
-                $sent[$rows[0]['internal_id']] = array_sum(array_column($rows, 'quantity'));
+            } else {
+                $sent[$entry->subject] = array_column($rows, 'quantity', 'location_id');
             }
         }
 
@@ -125,7 +126,7 @@ final class InventoryPush
 
     /**
      * @param  Collection<int, Mapping>  $locations
-     * @return array<int, array{inventory_item_id: string, location_id: string, quantity: int, label: string, location_label: string, variant_id: string, internal_id: int}>
+     * @return array<int, array{inventory_item_id: string, location_id: string, quantity: int, label: string, location_label: string, variant_id: string, internal_id: int, sent: int|null}>
      */
     public function quantitiesFor(Connection $connection, string $subject, Collection $locations, ?Mapping $primary): array
     {
@@ -152,12 +153,14 @@ final class InventoryPush
             return [];
         }
         $stock = app(InventoryStock::class);
-        // A kit sold from its components has no stock or bins of its own:
-        // its availability is placed like an unbinned product's.
+        // A kit sold from its components has no stock or bins of its own: its
+        // availability is placed like an unbinned product's, and every other
+        // location is set to 0, so none keeps a count pushed before.
         $kit = KitStock::isKit($target);
+        $sent = $kit ? (array) $mapping->meta(KitStock::SENT, []) : [];
         $budget = $kit ? KitStock::available($target) : max(0, (int) $target->stock - $stock->held($target));
-        if ($type === 'variant' && ! InventoryStock::supportsVariantBins()) {
-            return $primary === null ? [] : [$base + ['location_id' => $primary->external_id, 'location_label' => (string) $primary->external_label, 'quantity' => $budget]];
+        if ($type === 'variant' && ! $kit && ! InventoryStock::supportsVariantBins()) {
+            return $primary === null ? [] : [$base + ['location_id' => $primary->external_id, 'location_label' => (string) $primary->external_label, 'quantity' => $budget, 'sent' => null]];
         }
         $free = $kit ? collect() : $stock->freeByWarehouse($target);
         // Unassigned stock retains the historic primary-location fallback.
@@ -166,16 +169,17 @@ final class InventoryPush
             if ($location->internal_type === Locations::ALL_STOCK) {
                 $quantity = $budget;
             } elseif ($unassigned) {
-                if ($primary === null || $location->id !== $primary->id) {
+                $isPrimary = $location->id === $primary?->id;
+                if (! $isPrimary && ! $kit) {
                     continue;
                 }
-                $quantity = $budget;
+                $quantity = $isPrimary ? $budget : 0;
             } else {
                 $quantity = min($budget, max(0, (int) $free->get((int) $location->internal_id, 0)));
             }
             // A global hold cannot be advertised as available in several locations.
             $budget -= $quantity;
-            $rows[] = $base + ['location_id' => $location->external_id, 'location_label' => (string) $location->external_label, 'quantity' => $quantity];
+            $rows[] = $base + ['location_id' => $location->external_id, 'location_label' => (string) $location->external_label, 'quantity' => $quantity, 'sent' => $sent[$location->external_id] ?? null];
         }
 
         return $rows;
