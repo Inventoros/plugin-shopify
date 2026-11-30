@@ -12,10 +12,13 @@ namespace Inventoros\Plugins\Shopify\Kit\Exceptions;
  *
  * $authentication marks a credentials failure: the connection is put into
  * the error state and stops syncing until it is tested again.
+ *
+ * $refused marks a change the provider understood and refused for what it
+ * says, as opposed to a store or request it would not serve at all.
  */
 final class PermanentError extends IntegrationException
 {
-    public function __construct(string $message, public readonly bool $authentication = false)
+    public function __construct(string $message, public readonly bool $authentication = false, public readonly bool $refused = false)
     {
         parent::__construct($message);
     }

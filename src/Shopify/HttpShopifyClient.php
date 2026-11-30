@@ -477,7 +477,7 @@ final class HttpShopifyClient implements ShopifyClient
 
         $messages = array_map(fn (array $error) => (string) ($error['message'] ?? 'error'), $userErrors);
 
-        throw new PermanentError('Shopify rejected the change: '.$this->clean(implode('; ', array_slice($messages, 0, 3))));
+        throw new PermanentError('Shopify rejected the change: '.$this->clean(implode('; ', array_slice($messages, 0, 3))), refused: true);
     }
 
     private function clean(string $message): string

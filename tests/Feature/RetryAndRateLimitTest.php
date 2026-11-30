@@ -170,6 +170,25 @@ final class RetryAndRateLimitTest extends TestCase
         $this->assertSame(Connection::CONNECTED, $this->store->fresh()->status);
     }
 
+    public function test_only_a_user_error_counts_as_a_refused_change(): void
+    {
+        $responses = [
+            [Http::response(FakeShopifyClient::fixture('user_errors'), 200), true],
+            [Http::response('frozen', 402), false],
+            [Http::response(['errors' => [['message' => 'Invalid query']]], 200), false],
+        ];
+        Http::fake([self::ENDPOINT => Http::sequence(array_column($responses, 0))]);
+
+        foreach ($responses as [, $refused]) {
+            try {
+                app(ClientFactory::class)->make($this->store)->setInventoryQuantities([['inventory_item_id' => '4001', 'location_id' => '1001', 'quantity' => 1]], 'key');
+                $this->fail('The change should have failed.');
+            } catch (PermanentError $error) {
+                $this->assertSame($refused, $error->refused, $error->getMessage());
+            }
+        }
+    }
+
     public function test_five_failures_in_a_row_open_the_circuit_and_a_success_or_resume_closes_it(): void
     {
         $health = app(ConnectionHealth::class);
