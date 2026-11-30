@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace Inventoros\Plugins\Shopify\Support;
 
 use App\Models\Inventory\Product;
+use App\Models\Inventory\ProductComponent;
 use App\Models\Inventory\ProductVariant;
 use App\Models\Shipping\Shipment;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Inventoros\Plugins\Shopify\Jobs\PushFulfilments;
 use Inventoros\Plugins\Shopify\Jobs\PushInventory;
@@ -19,6 +21,7 @@ use Inventoros\Plugins\Shopify\Shopify\SyncPolicy;
 use Inventoros\Plugins\Shopify\Sync\Catalog;
 use Inventoros\Plugins\Shopify\Sync\FulfilmentPush;
 use Inventoros\Plugins\Shopify\Sync\InventoryPush;
+use Inventoros\Plugins\Shopify\Sync\KitStock;
 use Inventoros\Plugins\Shopify\Sync\ProductPush;
 use Throwable;
 
@@ -35,7 +38,9 @@ final class Listeners
 
     /**
      * stock_changed($product, $variant, $change): queue a stock push for
-     * every connection that owns stock in Inventoros and maps this item.
+     * every connection that owns stock in Inventoros and maps this item,
+     * and for every mapped kit that has this product as a component (how
+     * many kits can be made just changed; see KitStock).
      *
      * @param  array<string, mixed>  $change
      */
@@ -46,18 +51,42 @@ final class Listeners
         }
 
         self::guard(function () use ($product, $variant) {
-            [$type, $id] = $variant instanceof ProductVariant ? ['variant', (int) $variant->id] : ['product', (int) $product->id];
-
-            foreach (self::connected((int) $product->organization_id) as $connection) {
-                $policy = SyncPolicy::for($connection);
-
-                if (! $policy->pushesStock() || ! self::isMapped($connection, $type, $id)) {
-                    continue;
-                }
-
-                app(Outbox::class)->put($connection, InventoryPush::KIND, InventoryPush::subject($type, $id), [], $policy->pushDelay());
-                PushInventory::dispatch($connection->id)->delay(now()->addSeconds($policy->pushDelay()));
+            $organizationId = (int) $product->organization_id;
+            $connections = self::connected($organizationId);
+            if ($connections->isEmpty()) {
+                return;
             }
+
+            $subjects = [$variant instanceof ProductVariant ? ['variant', (int) $variant->id] : ['product', (int) $product->id]];
+            if (! $variant instanceof ProductVariant) {
+                foreach (KitStock::kitsUsing($organizationId, [(int) $product->id]) as $kitId) {
+                    $subjects[] = ['product', $kitId];
+                }
+            }
+
+            self::queue($connections, $subjects);
+        });
+    }
+
+    /**
+     * eloquent.saved / eloquent.deleted on a core ProductComponent: queue
+     * the kit whose component list changed, after the surrounding
+     * transaction commits (core fires no hook for it).
+     */
+    public static function componentChanged(mixed $component): void
+    {
+        if (! $component instanceof ProductComponent || ! KitStock::supported()) {
+            return;
+        }
+
+        DB::afterCommit(static function () use ($component): void {
+            self::guard(function () use ($component) {
+                $kit = Product::withoutGlobalScopes()->find($component->parent_product_id);
+
+                if (KitStock::isKit($kit)) {
+                    self::queue(self::connected((int) $kit->organization_id), [['product', (int) $kit->id]]);
+                }
+            });
         });
     }
 
@@ -145,6 +174,36 @@ final class Listeners
         }
 
         return self::$connections[$organizationId];
+    }
+
+    /**
+     * Queue a stock push of the items each connection maps.
+     *
+     * @param  Collection<int, Connection>  $connections
+     * @param  array<int, array{0: string, 1: int}>  $subjects  [internal type, internal id]
+     */
+    private static function queue(Collection $connections, array $subjects): void
+    {
+        foreach ($connections as $connection) {
+            $policy = SyncPolicy::for($connection);
+
+            if (! $policy->pushesStock()) {
+                continue;
+            }
+
+            $queued = false;
+            foreach ($subjects as [$type, $id]) {
+                if (! self::isMapped($connection, $type, $id)) {
+                    continue;
+                }
+                app(Outbox::class)->put($connection, InventoryPush::KIND, InventoryPush::subject($type, $id), [], $policy->pushDelay());
+                $queued = true;
+            }
+
+            if ($queued) {
+                PushInventory::dispatch($connection->id)->delay(now()->addSeconds($policy->pushDelay()));
+            }
+        }
     }
 
     private static function isMapped(Connection $connection, string $type, int $id): bool
