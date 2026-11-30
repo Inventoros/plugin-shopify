@@ -26,6 +26,9 @@ final class FakeShopifyClient implements ShopifyClient
     /** @var array<string, array<int, Throwable>> */
     private array $failures = [];
 
+    /** @var array<string, Throwable> "item@location" => thrown by any setInventoryQuantities call naming it */
+    public array $refuseQuantities = [];
+
     /** @var array<string, mixed> */
     public array $shop;
 
@@ -183,6 +186,11 @@ final class FakeShopifyClient implements ShopifyClient
     public function setInventoryQuantities(array $quantities, string $idempotencyKey): void
     {
         $this->record(__FUNCTION__, [$quantities, $idempotencyKey]);
+        foreach ($quantities as $row) {
+            if (isset($this->refuseQuantities[$row['inventory_item_id'].'@'.$row['location_id']])) {
+                throw $this->refuseQuantities[$row['inventory_item_id'].'@'.$row['location_id']];
+            }
+        }
         $this->pushes[] = ['quantities' => $quantities, 'key' => $idempotencyKey];
     }
 

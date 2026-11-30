@@ -10,7 +10,7 @@ All notable changes to this plugin are documented here. The format follows [Keep
 
 ### Fixed
 
-- A mapped kit on Inventoros 2.7 and newer is set to 0 at every mapped location that does not carry its count. Such a location kept whatever was pushed there before (the kit's own stock, or the count from when it was the primary location), so Shopify offered too many kits. The scheduled sync compares counts per location and sends only the locations that changed.
+- A mapped kit on Inventoros 2.7 and newer is set to 0 at every mapped location that does not carry its count. Such a location kept whatever was pushed there before (the kit's own stock, or the count from when it was the primary location), so Shopify offered too many kits. The scheduled sync compares counts per location and sends only the locations that changed. These zeros are sent after every real count, and one Shopify refuses (the variant is not stocked at that location) is logged as a warning and skipped, so it never holds back other stock.
 - A mapped kit changed to another product type is pushed its own stock once by the scheduled sync. It kept the kit count until its stock next moved.
 - Variants of a kit are pushed as 0, because Inventoros never sells a kit by variant, and the scheduled sync sends the 0 once when their product becomes a kit.
 

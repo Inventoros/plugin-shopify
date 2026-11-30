@@ -12,10 +12,15 @@ use App\Models\Order\Order;
 use App\Services\StockReservationService;
 use Illuminate\Support\Facades\Queue;
 use Inventoros\Plugins\Shopify\Jobs\PushInventory;
+use Inventoros\Plugins\Shopify\Kit\Exceptions\PermanentError;
+use Inventoros\Plugins\Shopify\Kit\Exceptions\RateLimited;
+use Inventoros\Plugins\Shopify\Kit\Exceptions\TransientError;
 use Inventoros\Plugins\Shopify\Kit\Mapping\MappingStore;
+use Inventoros\Plugins\Shopify\Kit\Models\Connection;
 use Inventoros\Plugins\Shopify\Kit\Models\DeadLetter;
 use Inventoros\Plugins\Shopify\Kit\Models\Mapping;
 use Inventoros\Plugins\Shopify\Kit\Models\OutboxEntry;
+use Inventoros\Plugins\Shopify\Kit\Models\SyncLog;
 use Inventoros\Plugins\Shopify\Kit\Outbox\Outbox;
 use Inventoros\Plugins\Shopify\Sync\Catalog;
 use Inventoros\Plugins\Shopify\Sync\InventoryPush;
@@ -24,6 +29,7 @@ use Inventoros\Plugins\Shopify\Sync\Locations;
 use Inventoros\Plugins\Shopify\Tests\Concerns\ShopifyWorld;
 use Inventoros\Plugins\Shopify\Tests\TestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Throwable;
 
 /**
  * On cores that sell kits from their components, a kit mapped to a Shopify
@@ -290,6 +296,149 @@ final class KitAvailabilityTest extends TestCase
         $this->scheduledSync();
 
         $this->assertSame([], $this->pushed());
+    }
+
+    private function queuePush(string ...$subjects): void
+    {
+        foreach ($subjects as $subject) {
+            app(Outbox::class)->put($this->store, InventoryPush::KIND, $subject);
+        }
+    }
+
+    private function refused(): PermanentError
+    {
+        return new PermanentError('Shopify rejected the change: not stocked at the location', refused: true);
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private function idempotencyKeys(): array
+    {
+        return array_column(array_column(array_filter($this->shopify->calls, fn (array $call) => $call[0] === 'setInventoryQuantities'), 1), 1);
+    }
+
+    public function test_a_refused_zero_at_another_location_holds_nothing_back(): void
+    {
+        Queue::fake();
+        $this->tee->forceFill(['type' => 'kit'])->saveQuietly();
+        $loose = $this->product('LOOSE-1', 'Loose part', 6, $this->binA);
+        Mapping::query()->where('connection_id', $this->store->id)->where('internal_type', 'variant')->where('internal_id', $this->teeM->id)->sole()->forceFill(['internal_type' => 'product', 'internal_id' => $loose->id])->save();
+        $this->shopify->refuseQuantities['4001@1002'] = $this->refused();
+        $this->queuePush(InventoryPush::subject('product', (int) $this->kit->id), InventoryPush::subject('product', (int) $loose->id), InventoryPush::subject('variant', (int) $this->teeS->id));
+
+        (new PushInventory($this->store->id))->handle();
+
+        $this->assertEquals([
+            '4001@1001' => 3,
+            '4002@1001' => 0, '4002@1002' => 0,
+            '4003@1001' => 6, '4003@1002' => 0,
+        ], $this->pushed());
+        $this->assertSame(0, OutboxEntry::query()->count());
+        $this->assertSame(0, DeadLetter::query()->count());
+
+        $warning = SyncLog::query()->where('level', SyncLog::WARNING)->sole();
+        $this->assertSame('1002', $warning->context['location_id']);
+        $this->assertSame((int) $this->kit->id, (int) $warning->internal_id);
+        $this->assertSame(0, SyncLog::query()->where('action', 'push_inventory')->where('internal_id', $this->kit->id)->where('message', 'like', 'Set % to 0%')->count());
+
+        $keys = $this->idempotencyKeys();
+        $this->assertCount(4, $keys, 'the counts, the zeros, then each zero alone');
+        $this->assertSame($keys, array_values(array_unique($keys)));
+
+        $this->scheduledSync();
+        $this->assertSame([], $this->pushed());
+    }
+
+    public function test_a_single_refused_zero_is_not_sent_twice(): void
+    {
+        Queue::fake();
+        $this->shopify->refuseQuantities['4001@1002'] = $this->refused();
+
+        $this->scheduledSync();
+        $this->assertSame(['4001@1001' => 3], $this->pushed());
+        $this->assertCount(2, $this->idempotencyKeys());
+
+        $this->scheduledSync();
+        $this->assertCount(2, $this->idempotencyKeys(), 'nothing is sent again');
+        $this->assertSame(0, OutboxEntry::query()->count());
+    }
+
+    public function test_a_refused_count_still_fails_the_push(): void
+    {
+        Queue::fake();
+        $this->shopify->refuseQuantities['4001@1001'] = $this->refused();
+        $this->queuePush(InventoryPush::subject('product', (int) $this->kit->id));
+
+        (new PushInventory($this->store->id))->handle();
+
+        $this->assertSame([], $this->pushed(), 'the zero waits until the count is applied');
+        $this->assertSame(1, OutboxEntry::query()->count());
+        $this->assertSame(1, DeadLetter::query()->count());
+    }
+
+    public function test_a_refused_zero_at_the_primary_location_still_fails_the_push(): void
+    {
+        Queue::fake();
+        $this->tee->forceFill(['type' => 'kit'])->saveQuietly();
+        $this->shopify->refuseQuantities['4002@1001'] = $this->refused();
+        $this->queuePush(InventoryPush::subject('variant', (int) $this->teeS->id));
+
+        (new PushInventory($this->store->id))->handle();
+
+        $this->assertSame(1, OutboxEntry::query()->count());
+        $this->assertSame(1, DeadLetter::query()->count());
+    }
+
+    /**
+     * @return array<string, array{0: Throwable}>
+     */
+    public static function otherFailures(): array
+    {
+        return [
+            'rate limit' => [new RateLimited('Slow down', 5)],
+            'network' => [new TransientError('Could not reach Shopify')],
+            'credentials' => [new PermanentError('Token refused', authentication: true)],
+            'frozen store' => [new PermanentError('The Shopify store is frozen or unpaid (HTTP 402).')],
+        ];
+    }
+
+    #[DataProvider('otherFailures')]
+    public function test_any_other_failure_of_a_zero_still_fails_the_push(Throwable $error): void
+    {
+        Queue::fake();
+        $this->shopify->refuseQuantities['4001@1002'] = $error;
+        $this->queuePush(InventoryPush::subject('product', (int) $this->kit->id));
+
+        (new PushInventory($this->store->id))->handle();
+
+        $this->assertSame(['4001@1001' => 3], $this->pushed());
+        $this->assertSame(1, OutboxEntry::query()->count());
+
+        // The retry repeats the same calls under the same keys.
+        $this->shopify->refuseQuantities = [];
+        $this->store->fresh()->forceFill(['status' => Connection::CONNECTED])->save();
+        (new PushInventory($this->store->id))->handle();
+
+        $this->assertSame(['4001@1001' => 3, '4001@1002' => 0], $this->pushed());
+        $this->assertSame(0, OutboxEntry::query()->count());
+        $keys = $this->idempotencyKeys();
+        $this->assertCount(4, $keys);
+        $this->assertSame(array_slice($keys, 0, 2), array_slice($keys, 2));
+    }
+
+    public function test_a_transient_failure_of_a_zero_sent_alone_still_fails_the_push(): void
+    {
+        Queue::fake();
+        $this->tee->forceFill(['type' => 'kit'])->saveQuietly();
+        $this->shopify->refuseQuantities['4001@1002'] = $this->refused();
+        $this->shopify->refuseQuantities['4002@1002'] = new RateLimited('Slow down', 5);
+        $this->queuePush(InventoryPush::subject('product', (int) $this->kit->id), InventoryPush::subject('variant', (int) $this->teeS->id));
+
+        (new PushInventory($this->store->id))->handle();
+
+        $this->assertEquals(['4001@1001' => 3, '4002@1001' => 0], $this->pushed());
+        $this->assertSame(2, OutboxEntry::query()->count());
     }
 
     public function test_editing_the_component_list_pushes_the_kit_at_once(): void
