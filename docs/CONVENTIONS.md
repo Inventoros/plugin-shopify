@@ -109,7 +109,7 @@ Everything a plugin adds to the shared application carries its slug, so two plug
 }
 ```
 
-Core reads `name`, `description`, `version`, `author`, `author_url`, `requires`, `requires_php`, `main_file` and `ui`, and ignores the rest. The `inventoros` block is for tooling and reviewers: `tier` is `free` or `paid`; `depends` is always empty for official plugins (see the matrix principles); `integrates_with` lists plugins whose hooks it uses when present; `kit_version` is the integration kit copy it carries.
+Core reads `name`, `description`, `version`, `author`, `author_url`, `requires`, `requires_php`, `main_file` and `ui`, and ignores the rest. The `inventoros` block is for tooling and reviewers: `depends` is always empty for official plugins; `integrates_with` lists plugins whose hooks it uses when present; `kit_version` is the integration kit copy it carries.
 
 ## 4. Registration
 
@@ -173,46 +173,14 @@ The template repository has one more job, **renamed copy**: it runs `bin/rename.
 - ZIP layout: one top-level folder named after the slug containing the packed files from section 1; forward-slash entries; no symlinks, `.htaccess`, `.user.ini`, PHAR or PHP under `dist/`, `ui/`, `public/` or `assets/` (the marketplace refuses those); under 2000 entries and 50 MB uncompressed.
 - `git tag vX.Y.Z && git push origin vX.Y.Z` runs `release.yml`: checks the tag against `plugin.json` and `CHANGELOG.md`, builds the bundle, packages, verifies the ZIP against the core installer, and publishes a GitHub release with `{slug}-X.Y.Z.zip` and its `.sha256`.
 - Signing: the marketplace signs packages with its Ed25519 key over `slug|version|sha256` when it imports them (`php artisan marketplace:import-release-asset {slug} {zip url}` on inventoros.com, or a developer submission). Plugin repositories hold no signing keys. For installs that require signed uploads, `php artisan update:sign {zip}` produces a detached signature with the operator's own key.
-- Private repositories (paid plugins) need an authenticated download; publish those through the developer submission until the import command accepts a token (SDK gap G18).
 
 ## 11. Licensing
 
-**Free plugins**: AGPL-3.0-or-later, the full license text in `LICENSE`, `"license": "AGPL-3.0-or-later"` in `plugin.json`. The core is licensed AGPL-3.0-only; the two are compatible (an or-later plugin may be combined under 3.0). No licensing logic, keys or proprietary services in free repositories, and no free plugin may require a paid one.
-
-**Paid plugins**: proprietary (`LicenseRef-Inventoros-Commercial`, the commercial terms in `LICENSE`), private repositories, sold through the marketplace.
-
-Enforcement, in order of strength:
-
-1. **Install and update gating (works today)**: the marketplace serves a paid package only to an organization whose connected inventoros.com token owns it; packages are signed.
-2. **Runtime licence (Inventoros#251, inventoros.com#34)**: the marketplace signs a per-install, per-organization entitlement; core verifies it on every read, refreshes it daily and allows a 14-day offline grace period. A paid plugin asks `plugin_licence($slug, $organization = null)`, which never throws and never contacts the marketplace, and gets a `PluginLicence` with `status` `valid` / `expired` / `missing` / `unknown`, a `reason`, `allowsWrites()` (the same as `isValid()`) and `toArray()`. Only `valid` (which includes the grace period) unlocks writes.
-
-```php
-// Feature-detect: cores without the SDK have no licence to check.
-$licence = function_exists('plugin_licence')
-    ? plugin_licence('insights', $organizationId)   // pass the organization in jobs, commands and schedules
-    : null;
-
-if ($licence !== null && ! $licence->allowsWrites()) {
-    // Read-only: render pages with a renew notice (pass $licence->toArray() as a prop),
-    // refuse writes with a clear message, skip syncs and record why. Keep all data.
-}
-```
-
-The template carries this example, commented out, in `SettingsController`; free plugins ship no licence logic.
-
-The licence check **fails safe**:
-
-| State | What the plugin does |
-|-------|----------------------|
-| `valid` (licensed, or within the offline grace period) | Everything. |
-| `expired`, `missing` or `unknown` | Its pages open read-only with a notice and a link to renew; its write routes refuse with a clear message; its schedules and syncs stop and say so in their history. Its data is kept. |
-| Never, in any state | Blocking a core page, changing or hiding core records (stock, orders, products), deleting plugin data, phoning home on every request, or failing a request because the marketplace is unreachable. |
-
-No security through obscurity: the check is ordinary readable PHP; the protection is the signed entitlement and the license terms, not hidden code.
+**Free plugins**: AGPL-3.0-or-later, the full license text in `LICENSE`, `"license": "AGPL-3.0-or-later"` in `plugin.json`. The core is licensed AGPL-3.0-only; the two are compatible (an or-later plugin may be combined under 3.0). No licensing logic, keys or proprietary services in the repository.
 
 ## 12. The integration kit
 
-Shared infrastructure for Shopify, WooCommerce, Amazon, ShipStation, QuickBooks and Xero (and later providers).
+Shared infrastructure for Shopify, WooCommerce, Amazon and ShipStation.
 
 | Part | What it does |
 |------|--------------|
@@ -229,7 +197,7 @@ Shared infrastructure for Shopify, WooCommerce, Amazon, ShipStation, QuickBooks 
 
 Why not the alternatives:
 
-- **A separate kit plugin that others depend on** breaks independent install and removal: deleting the kit would break every integration, core has no dependency resolution (G17), and two integrations would be forced onto one kit version at upgrade time.
+- **A separate kit plugin that others depend on** breaks independent install and removal: deleting the kit would break every integration, core has no dependency resolution, and two integrations would be forced onto one kit version at upgrade time.
 - **A composer package** cannot be installed on cPanel, where there is no composer, and a shared package loaded by two plugins at different versions would collide on class names.
 - **Core** is where it should end up, but only once three plugins have exercised the same API: putting a half-designed sync framework in core freezes it into the core's release cadence and its compatibility promises. After Shopify, WooCommerce and Amazon ship, the stable parts (webhook inbox route group, encrypted connection storage, sync-run model) become SDK proposals; plugins then feature-detect them.
 
