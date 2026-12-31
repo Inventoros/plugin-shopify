@@ -29,7 +29,7 @@ final class RetryAfter
 
         // HTTP accepts three date forms. A natural-language date parser
         // would also accept relative times such as "tomorrow".
-        foreach ([DATE_RFC7231, DATE_RFC850, 'D M j H:i:s Y'] as $format) {
+        foreach (['D, d M Y H:i:s \G\M\T', DATE_RFC850, 'D M j H:i:s Y'] as $format) {
             $at = DateTimeImmutable::createFromFormat($format, $header, new DateTimeZone('UTC'));
             if ($at !== false && DateTimeImmutable::getLastErrors() === false) {
                 return max(1, (int) ceil(now()->diffInSeconds($at, false)));
