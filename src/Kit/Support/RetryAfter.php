@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace Inventoros\Plugins\Shopify\Kit\Support;
 
-use Illuminate\Support\Carbon;
-use Throwable;
+use DateTimeImmutable;
+use DateTimeZone;
 
 /**
  * Reads a Retry-After header: delta seconds ("2", or "2.0" as Shopify sends
@@ -21,16 +21,21 @@ final class RetryAfter
             return $default;
         }
 
-        if (is_numeric($header)) {
-            return max(1, (int) ceil((float) $header));
+        if (preg_match('/^\d+(?:\.\d+)?$/D', $header) === 1) {
+            $seconds = ceil((float) $header);
+
+            return $seconds >= PHP_INT_MAX ? $default : max(1, (int) $seconds);
         }
 
-        try {
-            $at = Carbon::parse($header);
-        } catch (Throwable) {
-            return $default;
+        // HTTP accepts three date forms. A natural-language date parser
+        // would also accept relative times such as "tomorrow".
+        foreach ([DATE_RFC7231, DATE_RFC850, 'D M j H:i:s Y'] as $format) {
+            $at = DateTimeImmutable::createFromFormat($format, $header, new DateTimeZone('UTC'));
+            if ($at !== false && DateTimeImmutable::getLastErrors() === false) {
+                return max(1, (int) ceil(now()->diffInSeconds($at, false)));
+            }
         }
 
-        return max(1, (int) ceil(now()->diffInSeconds($at, false)));
+        return $default;
     }
 }
