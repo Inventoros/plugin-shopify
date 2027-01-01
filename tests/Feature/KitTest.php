@@ -137,6 +137,9 @@ final class KitTest extends TestCase
         $this->assertSame(2, RetryAfter::seconds('2.0'));
         $this->assertSame(1, RetryAfter::seconds('0.4'));
         $this->assertSame(5, RetryAfter::seconds(null, 5));
+        $this->assertSame(5, RetryAfter::seconds('tomorrow', 5));
+        $this->assertSame(5, RetryAfter::seconds('-3', 5));
+        $this->assertSame(5, RetryAfter::seconds('1e10', 5));
         $this->assertEqualsWithDelta(30, RetryAfter::seconds(now()->addSeconds(30)->toRfc7231String()), 2);
     }
 
